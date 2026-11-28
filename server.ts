@@ -183,7 +183,11 @@ Règles strictes :
   });
 
   const distDir = path.resolve(__dirname, 'dist');
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
+  const isProd =
+    fs.existsSync(distDir) &&
+    (process.env.NODE_ENV === 'production' ||
+      process.env.npm_lifecycle_event === 'start' ||
+      process.argv.includes('--prod'));
 
   if (isProd) {
     app.use(express.static(distDir));

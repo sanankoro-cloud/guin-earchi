@@ -3,6 +3,7 @@ import {
   Compass,
   DoorOpen,
   Grid3x3,
+  HelpCircle,
   Maximize2,
   MousePointer2,
   Plus,
@@ -11,6 +12,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { ARCHITECT_GLOSSARY } from '../data/glossary';
+import { InfoTooltip } from './InfoTooltip';
 import {
   OPENING_DEFAULTS,
   PLAN_TEMPLATES,
@@ -93,11 +96,25 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
   const [snapStep, setSnapStep] = useState<0.25 | 0.1>(0.25);
   const [zoom, setZoom] = useState<number>(48); // px per meter
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 80, y: 60 });
+  const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({
+    w: 0,
+    h: 0,
+  });
+  const hasAutoCenteredRef = useRef<boolean>(false);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
     rooms[0]?.id ?? null
   );
   const [selectedOpeningId, setSelectedOpeningId] = useState<string | null>(null);
   const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
+  const [guideMode, setGuideMode] = useState<boolean>(true);
+  const [canvasTooltip, setCanvasTooltip] = useState<{
+    x: number;
+    y: number;
+    title: string;
+    detail: string;
+    metric: string;
+    tip: string;
+  } | null>(null);
   const [hoverOpeningPreview, setHoverOpeningPreview] = useState<{
     roomId: string;
     edge: WallEdge;
@@ -122,6 +139,7 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
     const el = containerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 20) return;
     const bb = metrics.boundingBox;
     const targetZoom = Math.max(
       24,
@@ -129,8 +147,8 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
         70,
         Math.floor(
           Math.min(
-            (rect.width - 140) / Math.max(6, bb.width),
-            (rect.height - 140) / Math.max(6, bb.depth)
+            (rect.width - 120) / Math.max(6, bb.width),
+            (rect.height - 120) / Math.max(6, bb.depth)
           )
         )
       )
@@ -143,10 +161,24 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
   }, [metrics.boundingBox]);
 
   useEffect(() => {
-    centerView();
-    // Center once on mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const w = Math.floor(entry.contentRect.width);
+      const h = Math.floor(entry.contentRect.height);
+      if (w > 0 && h > 0) {
+        setContainerSize({ w, h });
+        if (!hasAutoCenteredRef.current) {
+          hasAutoCenteredRef.current = true;
+          centerView();
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [centerView]);
 
   // Add a magnetic room block either at a given world point or smartly snapped adjacent
   const addRoomBlock = useCallback(
@@ -366,6 +398,24 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
     [openings, rooms]
   );
 
+  // Hit-test wall segments (exterior load-bearing vs interior partition)
+  const findWallSegmentAt = useCallback(
+    (wx: number, wy: number) => {
+      const tol = 0.22;
+      for (const seg of metrics.wallSegments) {
+        const minX = Math.min(seg.x1, seg.x2) - tol;
+        const maxX = Math.max(seg.x1, seg.x2) + tol;
+        const minY = Math.min(seg.y1, seg.y2) - tol;
+        const maxY = Math.max(seg.y1, seg.y2) + tol;
+        if (wx >= minX && wx <= maxX && wy >= minY && wy <= maxY) {
+          return seg;
+        }
+      }
+      return null;
+    },
+    [metrics.wallSegments]
+  );
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -497,7 +547,89 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
     }
 
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      if (guideMode && canvasRef.current) {
+        const rect = canvasRef.current.getBoundingClientRect();
+        const localX = e.clientX - rect.left;
+        const localY = e.clientY - rect.top;
+
+        const opHit = findOpeningAt(wx, wy);
+        if (opHit) {
+          const gKey =
+            opHit.kind === 'window'
+              ? 'fenetre'
+              : opHit.kind === 'bay_window'
+              ? 'baie_vitree'
+              : opHit.kind === 'exterior_door'
+              ? 'porte_ext'
+              : 'porte_int';
+          const entry = ARCHITECT_GLOSSARY[gKey];
+          const extraAllege =
+            opHit.kind === 'window' || opHit.kind === 'bay_window'
+              ? ` · Allège ${opHit.sillHeight.toFixed(2)} m`
+              : '';
+          setCanvasTooltip({
+            x: localX,
+            y: localY,
+            title: entry.title,
+            detail:
+              opHit.kind === 'window'
+                ? `${entry.summary} Ici, l’allège mesure ${opHit.sillHeight.toFixed(2)} m depuis le sol.`
+                : entry.summary,
+            metric: `${OPENING_DEFAULTS[opHit.kind].label} · ${opHit.width.toFixed(2)}×${opHit.height.toFixed(2)} m${extraAllege} (-${(opHit.width * opHit.height).toFixed(2)} m² mur)`,
+            tip: entry.impact,
+          });
+          return;
+        }
+
+        const wallHit = findWallSegmentAt(wx, wy);
+        if (wallHit) {
+          const entry =
+            ARCHITECT_GLOSSARY[wallHit.isExterior ? 'mur_porteur' : 'cloison'];
+          setCanvasTooltip({
+            x: localX,
+            y: localY,
+            title: entry.title,
+            detail: entry.summary,
+            metric: `Longueur : ${wallHit.length.toFixed(2)} ml · ${wallHit.isExterior ? 'Façade extérieure' : 'Séparation intérieure'}`,
+            tip: entry.impact,
+          });
+          return;
+        }
+
+        // Check if hovering over a room
+        let hoveredRoom: RoomBlock | null = null;
+        for (let i = rooms.length - 1; i >= 0; i--) {
+          const r = rooms[i];
+          if (wx >= r.x && wx <= r.x + r.width && wy >= r.y && wy <= r.y + r.depth) {
+            hoveredRoom = r;
+            break;
+          }
+        }
+        if (hoveredRoom) {
+          const rm = metrics.roomMetrics.find((m) => m.roomId === hoveredRoom!.id);
+          setCanvasTooltip({
+            x: localX,
+            y: localY,
+            title: `${hoveredRoom.name} (Bloc magnétique)`,
+            detail:
+              'Glissez cette pièce pour l’aimanter bord à bord contre une autre pièce, ou tirez les poignées bleues pour modifier ses cotes.',
+            metric: `${(hoveredRoom.width * hoveredRoom.depth).toFixed(1)} m² · HSP ${hoveredRoom.height.toFixed(2)} m${rm && rm.heatingWatts > 0 ? ` · ${rm.heatingWatts} W (${rm.heatingBtu.toLocaleString('fr-FR')} BTU)` : ''}`,
+            tip: rm
+              ? `Plinthes estimées : ${rm.skirtingLength.toFixed(1)} ml · Murs nets à peindre : ${rm.netPaintableWallArea.toFixed(1)} m²`
+              : '',
+          });
+          return;
+        }
+
+        setCanvasTooltip(null);
+      } else if (canvasTooltip) {
+        setCanvasTooltip(null);
+      }
+      return;
+    }
+
+    if (canvasTooltip) setCanvasTooltip(null);
 
     if (drag.mode === 'pan') {
       setPan({
@@ -846,6 +978,7 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
     selectedRoom,
     snapGuides,
     hoverOpeningPreview,
+    containerSize,
   ]);
 
   // Handle drag-and-drop from the magnetic block palette onto canvas
@@ -885,9 +1018,9 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
   };
 
   return (
-    <div className="flex flex-col lg:flex-row h-[calc(100vh-12rem)] min-h-[600px] border border-slate-200 bg-white rounded-lg overflow-hidden">
+    <div className="flex flex-col lg:flex-row lg:h-[calc(100vh-11.5rem)] lg:min-h-[600px] border border-slate-200 bg-white rounded-lg overflow-hidden">
       {/* Left Palette: Pièces Magnétiques */}
-      <aside className="w-full lg:w-64 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/70 flex flex-col shrink-0">
+      <aside className="order-2 lg:order-1 w-full lg:w-64 border-t lg:border-t-0 lg:border-r border-slate-200 bg-slate-50/70 flex flex-col shrink-0 max-h-80 lg:max-h-none">
         <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
           <h2 className="text-sm font-semibold text-slate-900">Pièces magnétiques</h2>
           <span className="text-xs font-mono text-slate-500 tabular-nums">
@@ -930,7 +1063,10 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
               <button
                 key={tpl.id}
                 type="button"
-                onClick={() => onLoadTemplate(tpl.id)}
+                onClick={() => {
+                  onLoadTemplate(tpl.id);
+                  requestAnimationFrame(() => centerView());
+                }}
                 className="px-2.5 py-1.5 text-xs text-left text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded transition-colors truncate"
               >
                 {tpl.label}
@@ -941,7 +1077,7 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
       </aside>
 
       {/* Center Canvas Workspace */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="order-1 lg:order-2 flex-1 flex flex-col min-w-0">
         {/* Workspace Toolbar */}
         <div className="px-3 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1 flex-wrap">
@@ -1010,13 +1146,33 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setSnapStep((s) => (s === 0.25 ? 0.1 : 0.25))}
-              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-mono text-slate-600 border border-slate-200 rounded hover:bg-slate-50 whitespace-nowrap"
-              title="Pas d'aimantation"
+              onClick={() => {
+                setGuideMode((g) => !g);
+                setCanvasTooltip(null);
+              }}
+              aria-pressed={guideMode}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                guideMode
+                  ? 'bg-blue-50 text-blue-700 border-blue-200'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+              title="Afficher les info-bulles pédagogiques au survol du plan 2D"
             >
-              <Grid3x3 className="w-3.5 h-3.5" />
-              Pas {snapStep.toFixed(2)}m
+              <HelpCircle className="w-3.5 h-3.5" />
+              Guide novice
             </button>
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSnapStep((s) => (s === 0.25 ? 0.1 : 0.25))}
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-mono text-slate-600 border border-slate-200 rounded hover:bg-slate-50 whitespace-nowrap"
+                title="Pas d'aimantation"
+              >
+                <Grid3x3 className="w-3.5 h-3.5" />
+                Pas {snapStep.toFixed(2)}m
+              </button>
+              <InfoTooltip termKey="pas_aimantation" />
+            </div>
             <div className="flex items-center border border-slate-200 rounded overflow-hidden">
               <button
                 type="button"
@@ -1050,7 +1206,7 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
           ref={containerRef}
           onDragOver={(e) => e.preventDefault()}
           onDrop={handleCanvasDrop}
-          className="relative flex-1 overflow-hidden bg-slate-50"
+          className="relative flex-1 min-h-[460px] lg:min-h-0 overflow-hidden bg-slate-50"
         >
           <canvas
             ref={canvasRef}
@@ -1058,17 +1214,70 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
+            onPointerLeave={() => {
+              setCanvasTooltip(null);
+              setHoverOpeningPreview(null);
+            }}
             onWheel={handleWheel}
             className={`w-full h-full block touch-none ${
               tool === 'select' ? 'cursor-default' : 'cursor-crosshair'
             }`}
           />
 
+          {/* Interactive 2D Canvas Info-Bulle on Hover */}
+          {guideMode && canvasTooltip && containerRef.current && (
+            <div
+              role="status"
+              className="pointer-events-none absolute z-20 w-72 bg-white/95 border border-slate-200 rounded-lg shadow-md p-3 text-left space-y-1.5"
+              style={{
+                left: `${Math.min(
+                  Math.max(12, canvasTooltip.x + 16),
+                  Math.max(12, containerRef.current.clientWidth - 300)
+                )}px`,
+                top: `${Math.min(
+                  Math.max(12, canvasTooltip.y + 16),
+                  Math.max(12, containerRef.current.clientHeight - 175)
+                )}px`,
+              }}
+            >
+              <div className="text-xs font-semibold text-slate-900">
+                {canvasTooltip.title}
+              </div>
+              <div className="text-[11px] font-mono text-blue-700 tabular-nums">
+                {canvasTooltip.metric}
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                {canvasTooltip.detail}
+              </p>
+              {canvasTooltip.tip && (
+                <p className="text-[11px] text-slate-500 border-t border-slate-100 pt-1 leading-snug">
+                  {canvasTooltip.tip}
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Compass & Helper overlay */}
           <div className="pointer-events-none absolute top-3 right-3 flex items-center gap-1.5 bg-white/95 border border-slate-200 px-2.5 py-1 rounded text-xs font-mono text-slate-700">
             <Compass className="w-3.5 h-3.5 text-blue-600" />
             <span>Nord ↑</span>
           </div>
+
+          {/* Interactive Novice Glossary Quick Bar on 2D Plan */}
+          {guideMode && tool === 'select' && (
+            <div className="absolute bottom-3 left-3 bg-white/95 border border-slate-200 rounded-md px-3 py-1.5 flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+              <span className="font-medium text-slate-800">Lexique rapide :</span>
+              <InfoTooltip termKey="allege" triggerLabel="Allège" />
+              <span aria-hidden="true">·</span>
+              <InfoTooltip termKey="mur_porteur" triggerLabel="Mur porteur" />
+              <span aria-hidden="true">·</span>
+              <InfoTooltip termKey="cloison" triggerLabel="Cloison" />
+              <span aria-hidden="true">·</span>
+              <InfoTooltip termKey="porte_int" triggerLabel="Débattement" />
+              <span aria-hidden="true">·</span>
+              <InfoTooltip termKey="murs_nets" triggerLabel="Murs nets" />
+            </div>
+          )}
 
           {rooms.length === 0 && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
@@ -1092,7 +1301,7 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
       </div>
 
       {/* Right Inspector: Selected Room or Opening */}
-      <aside className="w-full lg:w-72 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white flex flex-col shrink-0 overflow-y-auto">
+      <aside className="order-3 w-full lg:w-72 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white flex flex-col shrink-0 overflow-y-auto">
         <div className="px-4 py-3 border-b border-slate-200">
           <h2 className="text-sm font-semibold text-slate-900">
             {selectedOpening
@@ -1151,9 +1360,15 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
                 </div>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">
-                  Hauteur d’allège (m)
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="font-medium text-slate-700">
+                    Hauteur d’allège (m)
+                  </label>
+                  <InfoTooltip
+                    termKey="allege"
+                    triggerLabel="Qu’est-ce qu’une allège ?"
+                  />
+                </div>
                 <input
                   type="number"
                   step="0.05"
@@ -1169,7 +1384,10 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
                 />
               </div>
               <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-slate-600">
-                <span>Surface déduite des murs</span>
+                <span className="inline-flex items-center gap-1">
+                  Surface déduite des murs
+                  <InfoTooltip termKey="murs_nets" />
+                </span>
                 <span className="font-mono font-semibold text-slate-900 tabular-nums">
                   {(selectedOpening.width * selectedOpening.height).toFixed(2)} m²
                 </span>
@@ -1235,8 +1453,9 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-700 mb-1">
-                    HSP (m)
+                  <label className="flex items-center gap-1 font-medium text-slate-700 mb-1">
+                    <span>HSP (m)</span>
+                    <InfoTooltip termKey="hsp" />
                   </label>
                   <input
                     type="number"
@@ -1297,9 +1516,12 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">
-                  Exposition solaire (calcul BTU)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-medium text-slate-700">
+                    Exposition solaire (calcul BTU)
+                  </label>
+                  <InfoTooltip termKey="exposition_btu" />
+                </div>
                 <div className="grid grid-cols-4 gap-1">
                   {(['S', 'E', 'W', 'N'] as Orientation[]).map((ori) => (
                     <button
@@ -1330,13 +1552,19 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span>Plinthes (hors portes)</span>
+                      <span className="inline-flex items-center gap-1">
+                        Plinthes (hors portes)
+                        <InfoTooltip termKey="plinthes" />
+                      </span>
                       <span className="font-mono text-slate-900 tabular-nums">
                         {rm.skirtingLength.toFixed(2)} ml
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span>Murs bruts / Déductions</span>
+                      <span className="inline-flex items-center gap-1">
+                        Murs bruts / Déductions
+                        <InfoTooltip termKey="murs_nets" />
+                      </span>
                       <span className="font-mono text-slate-900 tabular-nums">
                         {rm.grossWallArea.toFixed(1)} / -{rm.deductedOpeningsArea.toFixed(1)} m²
                       </span>
@@ -1371,21 +1599,30 @@ export const FloorPlan2DEditor: React.FC<FloorPlan2DEditorProps> = ({
               <p>
                 Cliquez sur une pièce ou une ouverture du plan pour ajuster ses cotes, matériaux ou orientation.
               </p>
-              <div className="pt-2 border-t border-slate-100 space-y-1">
-                <div className="flex justify-between">
-                  <span>Murs extérieurs nets</span>
+              <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <span className="inline-flex items-center gap-1">
+                    Murs extérieurs nets
+                    <InfoTooltip termKey="mur_porteur" />
+                  </span>
                   <span className="font-mono text-slate-900 tabular-nums">
                     {metrics.netExteriorWallArea.toFixed(1)} m²
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span>Cloisons intérieures</span>
+                <div className="flex justify-between items-center">
+                  <span className="inline-flex items-center gap-1">
+                    Cloisons intérieures
+                    <InfoTooltip termKey="cloison" />
+                  </span>
                   <span className="font-mono text-slate-900 tabular-nums">
                     {metrics.interiorPartitionLength.toFixed(1)} ml
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span>Ouvertures déduites</span>
+                <div className="flex justify-between items-center">
+                  <span className="inline-flex items-center gap-1">
+                    Ouvertures déduites
+                    <InfoTooltip termKey="murs_nets" />
+                  </span>
                   <span className="font-mono text-slate-900 tabular-nums">
                     -{metrics.totalDeductedOpeningsArea.toFixed(1)} m²
                   </span>
