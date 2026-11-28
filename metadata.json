@@ -1,0 +1,6 @@
+{
+  "name": "BâtiPlan",
+  "description": "Application web d'architecture 2D/3D sans jargon et moteur de chiffrage construction de A à Z (BOQ) en temps réel pour les non-architectes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
